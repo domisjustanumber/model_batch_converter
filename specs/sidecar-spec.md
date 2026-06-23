@@ -10,8 +10,8 @@ Each deployable ONNX artifact, or precision-specific group of equivalent ONNX ar
 
 | Artifact | Example |
 |----------|---------|
-| ONNX model | `yolo26-medium.onnx` |
-| Sidecar JSON | `yolo26-medium.json` |
+| ONNX model | `yolo26-nano_b2_fp16.onnx` |
+| Sidecar JSON | `yolo26-nano_b2_fp16.json` |
 | Precision-grouped ONNX models | `yolo26-nano_b2_fp32.onnx`, `yolo26-nano_b2_fp16.onnx` |
 | Precision-grouped sidecar JSON | `yolo26-nano_b2.json` |
 
@@ -19,6 +19,7 @@ Rules:
 
 - For single-artifact sidecars, the sidecar filename is `{model_id}.json`, where `model_id` matches the ONNX stem.
 - For precision-grouped sidecars, the sidecar filename uses the shared artifact stem without the trailing precision suffix. For example, `yolo26-nano_b2.json` may describe `yolo26-nano_b2_fp32.onnx`, `yolo26-nano_b2_fp16.onnx`, and `yolo26-nano_b2_int8.onnx`.
+- YOLO-Exporter may also emit single-artifact sidecars during export, where `{model_id}.json` sits beside one precision-specific ONNX file such as `yolo26-nano_b2_fp16.onnx`. The runtime contract is the same; only the `onnx` reference shape differs.
 - Use stable, human-readable `model_id` values (for example `yolo26-nano`, not `yolo26n`).
 - One sidecar describes either one ONNX file referenced in `onnx.filename`, or one precision-equivalent set of ONNX files referenced in `onnx.precision_artifacts`.
 - Optional derivative ONNX files (for example `*.preprocess_fp32.onnx`) do not get sidecars unless they define a separate runtime contract.
@@ -36,8 +37,8 @@ Because this schema has not shipped yet, schema version `1` includes both single
 ```json
 {
   "schema_version": 1,
-  "model_id": "yolo26-medium",
-  "display_name": "YOLO26 Medium",
+  "model_id": "yolo26-nano",
+  "display_name": "YOLO26 Nano",
   "family": "yolo26",
   "role": "detector",
   "onnx": { },
@@ -55,7 +56,7 @@ Because this schema has not shipped yet, schema version `1` includes both single
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `model_id` | string | yes | Stable identifier used in filenames and configuration. |
-| `display_name` | string | yes | Human-readable label for UI and logs. |
+| `display_name` | string | yes | Human-readable label for UI and logs. Do not include batch size, precision, or other variant suffixes; those belong in `model_id`, filenames, and `batching`. |
 | `family` | string | yes | Model family namespace (for example `yolo26`, `yolov8`). Used to group related variants. |
 | `role` | string | yes | High-level task role. Supported values are `"detector"` and `"pose_estimator"`. |
 
@@ -137,28 +138,81 @@ Skellytracker does not impose a hard schema-level maximum realtime batch size. I
 
 `batch_conversion` is intentionally declarative. It names a converter profile and the graph facts a compatible converter needs, but it does not embed executable logic. Consumers should support known `profile_id` and `rewrite_rules` values explicitly.
 
+The reference implementation in this repository is [`model_batch_convert`](../model_batch_converter/converter.py). It accepts either a full sidecar dict (`sidecar["batching"]["batch_conversion"]`) or a bare conversion profile. YOLO26 exports in this specification use static batch `2` as the conversion source; consumers derive fixed-batch artifacts for the requested runtime batch size before session creation.
+
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `batch_conversion.profile_id` | string | yes | Stable converter profile identifier. For YOLO26 exports, use `"yolo26-detector-static-batch"` or `"yolo26-pose-pose_estimator-static-batch"`. |
+| `batch_conversion.profile_id` | string | yes | Stable converter profile identifier. For YOLO26 exports, derive as `"{family}-{role}-static-batch"` (for example `"yolo26-detector-static-batch"` or `"yolo26-pose-pose_estimator-static-batch"`). |
 | `batch_conversion.source_batch_size` | integer | yes | Native fixed batch size of the source ONNX artifact. Must equal `batching.batch_size`, `input.shape[batch_axis]`, and fixed output batch dimensions. Must be greater than `1` for YOLO26 startup conversion. |
 | `batch_conversion.target_batch.minimum` | integer | yes | Smallest target batch size accepted by the converter. Use `1` for YOLO26. |
 | `batch_conversion.target_batch.axis` | integer | yes | Batch axis rewritten by the converter. Use `0` for YOLO26. |
-| `batch_conversion.rewrite_rules` | array[string] | yes | Ordered set of named rewrite operations required by this profile. |
+| `batch_conversion.rewrite_rules` | array[string] | yes | Ordered set of named rewrite operations required by this profile. YOLO26 profiles list all four rules below. |
 | `batch_conversion.tensor_matchers` | object | yes | Declarative descriptions of tensor patterns that batch conversion rewrites. |
-| `batch_conversion.target_batch_one` | object | conditional | Required when conversion to batch `1` needs a topology rewrite. |
+| `batch_conversion.target_batch_one` | object | conditional | Required for YOLO26 profiles. Describes the topology rewrite needed when converting to batch `1`. |
 | `batch_conversion.validation.input_shape` | array | yes | Expected generated input shape, using `"target_batch"` as a placeholder. |
 | `batch_conversion.validation.output_shapes` | array[array] | yes | Expected generated output shapes, using `"target_batch"` as a placeholder. |
 
-Supported YOLO26 `rewrite_rules`:
+#### Supported YOLO26 `rewrite_rules`
 
 | Rule | Description |
 |------|-------------|
 | `"metadata_batch"` | Rewrite ONNX metadata fields such as `batch` and `args["batch"]`. |
-| `"leading_value_info_batch"` | Rewrite fixed leading batch dimensions in graph inputs, outputs, and value-info entries, including batch-derived flattened dimensions. |
-| `"int64_shape_first_dim"` | Rewrite int64 shape tensors whose first element equals the source batch. Single-value int64 tensors must not be treated as shapes because they are often axes. |
-| `"batch_offset_initializer"` | Rewrite per-batch offset tensors shaped `[source_batch, 1]`, such as `[[0], [300], [600]]`. |
+| `"leading_value_info_batch"` | Rewrite fixed leading batch dimensions in graph inputs, outputs, and intermediate `value_info` entries. When a dimension equals `source_batch_size`, replace it with the target batch. When a dimension is greater than `source_batch_size` and divisible by it, scale it proportionally (for example `600` becomes `300` when converting batch `2` to batch `1`). |
+| `"int64_shape_first_dim"` | Rewrite 1-D int64 shape tensors whose first element equals the source batch. Single-value int64 tensors must not be treated as shapes because they are often axes. |
+| `"batch_offset_initializer"` | Rewrite per-batch offset tensors shaped `[source_batch, 1]` with values `[[0], [stride]]` for a batch-2 source graph (for example `[[0], [300]]`). |
 
-For YOLO26 detector and pose exports, target batch `1` removes an extra batch-offset `Add` node. The `target_batch_one` object describes the initializer that identifies this node and confirms that the converter must rewire the producer output and downstream consumers:
+#### `tensor_matchers`
+
+`tensor_matchers` documents the tensor patterns associated with the `int64_shape_first_dim` and `batch_offset_initializer` rewrite rules. Sidecar authors should populate the full matcher objects shown in the reference examples below. The reference converter reads `int64_shape_first_dim.minimum_size` (default `2`) and `batch_offset_initializer.stride` (optional stride validation).
+
+`tensor_matchers.int64_shape_first_dim`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `dtype` | string | yes | Element type. Use `"int64"`. |
+| `rank` | integer | yes | Tensor rank. Use `1`. |
+| `minimum_size` | integer | yes | Minimum number of elements required before treating a 1-D int64 tensor as a shape vector. Use `2`. |
+| `first_value` | string | yes | Sentinel for the leading batch dimension. Use `"source_batch"`. |
+| `rewrite_first_value_to` | string | yes | Sentinel for the rewritten batch dimension. Use `"target_batch"`. |
+
+`tensor_matchers.batch_offset_initializer`:
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `dtype` | string | yes | Element type. Use `"int64"`. |
+| `shape` | array | yes | Source tensor shape before conversion. Use `["source_batch", 1]`. |
+| `start` | integer | yes | Expected first offset value. Use `0`. |
+| `stride` | integer | yes | Spacing between per-batch offsets. For YOLO26, this equals the fixed instance-cap dimension from the primary output shape (for example `300` when outputs are shaped `[batch, 300, 6]` or `[batch, 300, 57]`). |
+| `rewrite_shape` | array | yes | Target tensor shape after conversion. Use `["target_batch", 1]`. |
+
+#### `target_batch_one`
+
+For YOLO26 detector and pose exports, converting to batch `1` removes an extra batch-offset `Add` node. `target_batch_one` names the offset initializer that identifies this node and tells the converter how to rewire the graph. The offset initializer name is role-specific:
+
+| Role | `offset_initializer_name` |
+|------|---------------------------|
+| `detector` | `/model.23/Mul_3_output_0` |
+| `pose_estimator` | `/model.23/Mul_4_output_0` |
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `remove_batch_offset_add` | boolean | yes | When `true`, remove the batch-offset `Add` node during conversion to batch `1`. |
+| `offset_initializer_name` | string | yes | Name of the `[source_batch, 1]` offset initializer wired into the `Add` node. |
+| `rewire_producer_output` | boolean | yes | When `true`, replace the producer output that fed the `Add` node with the `Add` output name. Converters must update the matching output slot on multi-output producers (for example `TopK`) rather than assuming a single-output tensor rename. |
+| `rewire_consumers` | boolean | yes | When `true`, replace downstream consumer inputs that referenced the pre-`Add` tensor with the `Add` output name. |
+
+Detector example:
+
+```json
+"target_batch_one": {
+  "remove_batch_offset_add": true,
+  "offset_initializer_name": "/model.23/Mul_3_output_0",
+  "rewire_producer_output": true,
+  "rewire_consumers": true
+}
+```
+
+Pose example:
 
 ```json
 "target_batch_one": {
@@ -168,6 +222,26 @@ For YOLO26 detector and pose exports, target batch `1` removes an extra batch-of
   "rewire_consumers": true
 }
 ```
+
+#### Reference converter behavior (`model_batch_convert`)
+
+The reference converter enforces these runtime checks before rewriting the graph:
+
+1. `profile_id` is present.
+2. `target_batch` is greater than or equal to `target_batch.minimum`.
+3. The source ONNX graph has exactly one input with a static leading batch dimension greater than `1`.
+4. That batch dimension equals `source_batch_size`.
+5. After rewriting, generated input and output shapes match `validation.input_shape` and `validation.output_shapes`, substituting `"target_batch"` with the requested target batch.
+
+Rewrite order for YOLO26 profiles:
+
+1. Apply `metadata_batch`.
+2. When `target_batch` is `1`, apply the `target_batch_one` topology rewrite.
+3. Apply `leading_value_info_batch` to graph inputs, `value_info`, and outputs.
+4. Apply `int64_shape_first_dim` and `batch_offset_initializer` to int64 initializers and constant tensor attributes.
+5. Validate shapes, then run `onnx.checker.check_model` on the generated artifact.
+
+Generated derivative ONNX files do not need their own sidecar when they preserve the same runtime contract except for batch dimension.
 
 ## Output contract (`outputs`)
 
@@ -188,7 +262,7 @@ For YOLO26 detector and pose exports, target batch `1` removes an extra batch-of
 | `person_class_id` | integer | yes | Class ID for the person category in this model's label map. |
 | `score_field` | string | yes | Name of the confidence field within `fields`. |
 | `class_field` | string or null | conditional | Name of the class ID field within `fields`. Use `null` when the output contains only person boxes and has no class field. |
-| `max_detections` | integer | yes | Maximum number of detections per batch item when output shape is fixed. |
+| `max_detections` | integer or null | yes | Maximum number of detections per batch item when output shape is fixed. Use `null` for packed pose rows where the instance cap is only expressed in `shape`. |
 | `may_include_non_person_classes` | boolean | yes | Whether non-person classes may appear and require filtering. |
 
 ### Detection row layout
@@ -375,9 +449,10 @@ Runtime actions Skellytracker applies after inference.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `requires_nms` | boolean | yes | Must match the primary detection output's `requires_nms`. |
-| `filter_class_id` | integer | yes | Default class ID to retain (for person-only pipelines, typically `0`). |
+| `filter_class_id` | integer | conditional | Default class ID to retain (for person-only pipelines, typically `0`). Required for detector sidecars; omit for one-stage pose estimators that do not expose a class filter step. |
 | `confidence_threshold_default` | number | yes | Default score threshold in `[0, 1]`. |
 | `map_boxes_to_source_image` | boolean | yes | Whether boxes in `coordinate_space: "letterboxed_input"` must be inverse-mapped to the original image. |
+| `map_keypoints_to_source_image` | boolean | conditional | Whether keypoints in `coordinate_space: "letterboxed_input"` must be inverse-mapped to the original image. Required for full-frame pose estimators such as YOLO26 pose and RTMO. |
 
 ## Consumer workflow
 
@@ -616,6 +691,8 @@ Recommended COCO-WholeBody overlay:
 - Draw face contours using ordered `face_*` labels: jaw `face_0..face_16`, left eyebrow `face_17..face_21`, right eyebrow `face_22..face_26`, nose bridge `face_27..face_30`, nose lower `face_31..face_35`, left eye `face_36..face_41`, right eye `face_42..face_47`, outer mouth `face_48..face_59`, inner mouth `face_60..face_67`.
 
 ## Reference example: YOLO26 Nano detector with precision artifacts
+
+YOLO26 detector examples in this specification use static batch `2`.
 
 ```json
 {
@@ -912,25 +989,44 @@ RTMO is a one-stage multi-person body pose estimator. It consumes the full sourc
 }
 ```
 
-## Reference example: YOLO26 pose estimator
+## Reference example: YOLO26 Pose Nano with precision artifacts
 
-YOLO26 pose models are one-stage person detector plus pose estimators. They consume the full source image and do **not** require a separate detector. The output layout must be inspected from the finalized ONNX artifact, but YOLO-style pose exports commonly pack each person row as a box, score/class fields, and COCO-17 keypoints.
+YOLO26 pose models are one-stage person detector plus pose estimators. They consume the full source image and do **not** require a separate detector. YOLO-Exporter examples use static batch `2`; when `batching.batch_conversion` is present, consumers may derive other fixed-batch artifacts before session creation. Packed pose exports commonly expose each person row as a box, score/class fields, and COCO-17 keypoints in a `[2, 300, 57]` tensor (`57 = 6 + 17 × 3`).
 
 ```json
 {
   "schema_version": 1,
-  "model_id": "yolo26-pose-medium",
-  "display_name": "YOLO26 Pose Medium",
+  "model_id": "yolo26-pose-nano",
+  "display_name": "YOLO26 Pose Nano",
   "family": "yolo26-pose",
   "role": "pose_estimator",
   "onnx": {
-    "filename": "yolo26-pose-medium.onnx",
-    "sha256": "<lowercase-hex-sha256>"
+    "precision_artifacts": {
+      "fp32": {
+        "filename": "yolo26-pose-nano_b2_fp32.onnx",
+        "sha256": "<lowercase-hex-sha256>",
+        "input_dtype": "float32"
+      },
+      "fp16": {
+        "filename": "yolo26-pose-nano_b2_fp16.onnx",
+        "sha256": "<lowercase-hex-sha256>",
+        "input_dtype": "float16"
+      },
+      "int8": {
+        "filename": "yolo26-pose-nano_b2_int8.onnx",
+        "sha256": "<lowercase-hex-sha256>",
+        "input_dtype": "uint8"
+      }
+    }
   },
   "input": {
     "name": "images",
-    "dtype": "float32",
-    "shape": [1, 3, 640, 640],
+    "dtype_by_precision": {
+      "fp32": "float32",
+      "fp16": "float16",
+      "int8": "uint8"
+    },
+    "shape": [2, 3, 640, 640],
     "layout": "NCHW",
     "dynamic_axes": {},
     "color_format": "RGB",
@@ -950,13 +1046,53 @@ YOLO26 pose models are one-stage person detector plus pose estimators. They cons
   "batching": {
     "batch_axis": 0,
     "supports_dynamic_batch": false,
-    "batch_size": 1
+    "batch_size": 2,
+    "batch_conversion": {
+      "profile_id": "yolo26-pose-pose_estimator-static-batch",
+      "source_batch_size": 2,
+      "target_batch": {
+        "minimum": 1,
+        "axis": 0
+      },
+      "rewrite_rules": [
+        "metadata_batch",
+        "leading_value_info_batch",
+        "int64_shape_first_dim",
+        "batch_offset_initializer"
+      ],
+      "tensor_matchers": {
+        "int64_shape_first_dim": {
+          "dtype": "int64",
+          "rank": 1,
+          "minimum_size": 2,
+          "first_value": "source_batch",
+          "rewrite_first_value_to": "target_batch"
+        },
+        "batch_offset_initializer": {
+          "dtype": "int64",
+          "shape": ["source_batch", 1],
+          "start": 0,
+          "stride": 300,
+          "rewrite_shape": ["target_batch", 1]
+        }
+      },
+      "target_batch_one": {
+        "remove_batch_offset_add": true,
+        "offset_initializer_name": "/model.23/Mul_4_output_0",
+        "rewire_producer_output": true,
+        "rewire_consumers": true
+      },
+      "validation": {
+        "input_shape": ["target_batch", 3, 640, 640],
+        "output_shapes": [["target_batch", 300, 57]]
+      }
+    }
   },
   "outputs": [
     {
-      "name": "poses",
+      "name": "output0",
       "dtype": "float32",
-      "shape": [1, "max_instances", 57],
+      "shape": [2, 300, 57],
       "rank": 3,
       "semantic": "poses",
       "fields": [
@@ -1341,10 +1477,11 @@ When adding a new model family or variant:
 1. **Inspect the finalized ONNX graph** and copy actual tensor names, dtypes, and shapes into the sidecar.
 2. **Set `requires_nms` from the host's required action**, not from exporter metadata or internal head design.
 3. **Keep filenames stable** using full model names (`yolo26-nano`, not `yolo26n`). For precision-grouped artifacts, use a shared sidecar basename without the trailing precision suffix, such as `yolo26-nano_b2.json` for `yolo26-nano_b2_fp16.onnx`.
-4. **Recompute `sha256`** whenever the ONNX artifact changes.
-5. **Document family-specific field order** only in `outputs[].fields`; avoid family logic elsewhere in the schema.
-6. **For pose estimators, inline the complete `keypoint_labels` array** and define `overlay` so consumers do not need hard-coded keypoint schemas.
-7. **Do not embed export logs or training metadata** in the sidecar. Runtime-relevant artifact facts, such as available precision artifacts and a declarative startup batch conversion profile, are allowed.
+4. **Keep `display_name` free of batch and precision suffixes.** Use `YOLO26 Nano`, not `YOLO26 Nano B2` or `YOLO26 Nano B2 FP16`; batch and precision belong in `model_id`, filenames, and `batching`.
+5. **Recompute `sha256`** whenever the ONNX artifact changes.
+6. **Document family-specific field order** only in `outputs[].fields`; avoid family logic elsewhere in the schema.
+7. **For pose estimators, inline the complete `keypoint_labels` array** and define `overlay` so consumers do not need hard-coded keypoint schemas.
+8. **Do not embed export logs or training metadata** in the sidecar. Runtime-relevant artifact facts, such as available precision artifacts and a declarative startup batch conversion profile, are allowed.
 
 ### When `requires_nms` should be `true`
 
@@ -1352,13 +1489,14 @@ Set `requires_nms: true` when the ONNX output contains overlapping candidate box
 
 ### When `requires_nms` should be `false`
 
-Set `requires_nms: false` when the ONNX output already provides a bounded set of detection rows per image that the host can filter directly (typical YOLO26 end-to-end `[batch, max_detections, 6]` exports).
+Set `requires_nms: false` when the ONNX output already provides a bounded set of detection rows per image that the host can filter directly (typical YOLO26 end-to-end `[2, 300, 6]` exports).
 
 ## Validation checklist
 
 Before publishing a sidecar:
 
 - [ ] `schema_version` is supported by Skellytracker
+- [ ] `display_name` does not include batch size, precision, or other variant suffixes
 - [ ] For single-artifact sidecars, `onnx.filename` matches the adjacent ONNX basename
 - [ ] For precision-grouped sidecars, every `onnx.precision_artifacts.*.filename` exists and follows the sidecar's artifact naming convention
 - [ ] For precision-grouped sidecars, `onnx.precision_artifacts` contains at least one precision artifact; no specific precision is required
@@ -1368,7 +1506,7 @@ Before publishing a sidecar:
 - [ ] `batching.batch_size`, `input.shape[batch_axis]`, and fixed output batch dimensions agree when present
 - [ ] `input.resize.target_size` agrees with fixed spatial dimensions in `input.shape` when both are present
 - [ ] `outputs[].requires_nms` equals `postprocessing.requires_nms`
-- [ ] If `batching.batch_conversion` is present, its `source_batch_size` agrees with the source artifact batch dimensions and generated ONNX artifacts are validated for requested batch dimensions before session creation
+- [ ] If `batching.batch_conversion` is present, its `source_batch_size` agrees with the source artifact batch dimensions, `profile_id` matches `{family}-{role}-static-batch`, `rewrite_rules` lists all four YOLO26 rules for YOLO26 exports, `tensor_matchers.batch_offset_initializer.stride` matches the output instance cap, `target_batch_one.offset_initializer_name` matches the model role, `validation` shapes use `"target_batch"` placeholders, and generated ONNX artifacts are validated for requested batch dimensions before session creation
 - [ ] `fields` order matches the model's actual output layout
 - [ ] `person_class_id` and `filter_class_id` match the model label map
 - [ ] Pose sidecars include `pose.requires_detector`, `pose.keypoint_count`, complete `pose.keypoint_labels`, and `overlay`
@@ -1379,7 +1517,8 @@ Before publishing a sidecar:
 
 ## Related files
 
-- Batch converter: [`model_batch_converter/converter.py`](../model_batch_converter/converter.py)
+- Batch converter: [`model_batch_converter/converter.py`](../model_batch_converter/converter.py) (`model_batch_convert`)
 - Sidecar generator (YOLO-Exporter): [`yolo_sidecar.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/yolo_sidecar.py)
 - Export entry point (YOLO-Exporter): [`export_all.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/export_all.py)
 - Sidecar tests (YOLO-Exporter): [`tests/test_yolo_sidecar.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/tests/test_yolo_sidecar.py)
+- Batch conversion tests (YOLO-Exporter): [`test_yolo26_det_batch_convert.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/test_yolo26_det_batch_convert.py), [`test_yolo26_pose_batch_convert.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/test_yolo26_pose_batch_convert.py)
