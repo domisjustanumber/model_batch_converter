@@ -1,4 +1,4 @@
-"""Sidecar-guided converter for static-batch YOLO26 ONNX exports."""
+"""Sidecar-guided converter for static-batch ONNX exports."""
 
 from __future__ import annotations
 
@@ -281,7 +281,7 @@ def _validate_generated_shapes(
             )
 
 
-def yolo26_batch_convert(
+def model_batch_convert(
     source_onnx: str | Path,
     output_onnx: str | Path,
     *,
@@ -289,7 +289,7 @@ def yolo26_batch_convert(
     sidecar: dict[str, Any] | None = None,
     batch_conversion: dict[str, Any] | None = None,
 ) -> StaticBatchRewriteSummary:
-    """Convert a static-batch YOLO26 ONNX export using sidecar conversion metadata."""
+    """Convert a static-batch ONNX export using sidecar conversion metadata."""
     profile_source = batch_conversion if batch_conversion is not None else sidecar
     if profile_source is None:
         raise ValueError("sidecar or batch_conversion must be provided")
