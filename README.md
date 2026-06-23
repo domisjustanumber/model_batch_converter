@@ -4,7 +4,14 @@ Sidecar-guided converter for static-batch ONNX exports. Reads `batching.batch_co
 
 ## Specification
 
-The sidecar schema and batch-conversion profile format are documented in [`specs/sidecar-spec.md`](specs/sidecar-spec.md).
+The sidecar schema and batch-conversion profile format are documented in [`model_batch_converter/specs/sidecar-spec.md`](model_batch_converter/specs/sidecar-spec.md). The spec is packaged with the library and can be referenced after install:
+
+```python
+from model_batch_converter import read_sidecar_spec, sidecar_spec_path
+
+spec_path = sidecar_spec_path()
+spec_text = read_sidecar_spec()
+```
 
 ## Usage
 

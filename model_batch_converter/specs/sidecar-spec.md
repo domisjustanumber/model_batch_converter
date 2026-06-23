@@ -138,7 +138,7 @@ Skellytracker does not impose a hard schema-level maximum realtime batch size. I
 
 `batch_conversion` is intentionally declarative. It names a converter profile and the graph facts a compatible converter needs, but it does not embed executable logic. Consumers should support known `profile_id` and `rewrite_rules` values explicitly.
 
-The reference implementation in this repository is [`model_batch_convert`](../model_batch_converter/converter.py). It accepts either a full sidecar dict (`sidecar["batching"]["batch_conversion"]`) or a bare conversion profile. YOLO26 exports in this specification use static batch `2` as the conversion source; consumers derive fixed-batch artifacts for the requested runtime batch size before session creation.
+The reference implementation in this repository is [`model_batch_convert`](../converter.py). It accepts either a full sidecar dict (`sidecar["batching"]["batch_conversion"]`) or a bare conversion profile. YOLO26 exports in this specification use static batch `2` as the conversion source; consumers derive fixed-batch artifacts for the requested runtime batch size before session creation.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
@@ -1517,7 +1517,7 @@ Before publishing a sidecar:
 
 ## Related files
 
-- Batch converter: [`model_batch_converter/converter.py`](../model_batch_converter/converter.py) (`model_batch_convert`)
+- Batch converter: [`converter.py`](../converter.py) (`model_batch_convert`)
 - Sidecar generator (YOLO-Exporter): [`yolo_sidecar.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/yolo_sidecar.py)
 - Export entry point (YOLO-Exporter): [`export_all.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/export_all.py)
 - Sidecar tests (YOLO-Exporter): [`tests/test_yolo_sidecar.py`](https://github.com/domisjustanumber/YOLO-Exporter/blob/main/tests/test_yolo_sidecar.py)

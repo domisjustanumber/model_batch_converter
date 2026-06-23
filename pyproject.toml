@@ -18,3 +18,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["model_batch_converter"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"model_batch_converter/specs/sidecar-spec.md" = "model_batch_converter/specs/sidecar-spec.md"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/model_batch_converter/specs/sidecar-spec.md",
+]
